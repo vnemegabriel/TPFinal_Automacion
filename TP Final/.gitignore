@@ -1,1 +1,24 @@
+# SDK de referencia del fabricante y entorno virtual
 TCP-IP-CR-Python-V4/
+.venv/
+
+# Imagenes generadas en corridas de vision y gemelo digital
+python/debug_*.png
+python/virtual_cam.png
+python/virtual_bg.png
+python/gemelo_snapshot.png
+
+# Parametros generados al chequear DH y calibrar camara
+python/calibration.json
+python/virtual_calibration.json
+python/dh_identificacion.json
+
+# Archivos temporales de Python, MATLAB y SO
+__pycache__/
+*.pyc
+*.pyo
+*.asv
+*.slxc
+slprj/
+.DS_Store
+Thumbs.db

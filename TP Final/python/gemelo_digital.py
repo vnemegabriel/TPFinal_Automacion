@@ -3,7 +3,7 @@ gemelo_digital.py — Gemelo Digital del Dobot Magician E6 (URDF + TCP/IP V4 + V
 
 Levanta un servidor TCP Dobot V4 real en 127.0.0.1:29999 compatible con DobotTCP 1.2.0,
 simula cinematica FK/IK exacta del URDF, fisica de ventosa/apilado y camara cenital virtual.
-Permite cargar fotos reales de la plancha y cubos desde `assets_gemelo/`.
+Permite cargar fotos reales de la plancha y cubos desde `TP Final/fotos_piezas/`.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import re
 import socketserver
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,52 @@ L_TOOL_MM = 65.0
 JOINT_LIM_DEG = [(-359.2, 359.2), (-135.0, 135.0), (-154.0, 154.0), (-160.0, 160.0), (-173.0, 173.0), (-359.2, 359.2)]
 BASE_DIR = Path(__file__).resolve().parent
 PHOTOS_DIR = BASE_DIR.parent / "fotos_piezas"
+W3, H3, WR = 760, 640, 480
+CAM_PANEL_BOX = (W3 + 10, 10, WR - 20, 340)
+
+
+def build_sim_cfg(base_cfg: dict | None = None) -> dict:
+    """Construye la configuracion del gemelo digital alineada con `dobot_pick_place.py --sim`."""
+    sim = dict(CFG if base_cfg is None else base_cfg)
+    sim.update({
+        "mat_size_mm": (200.0, 260.0),
+        "calib_pts_mm": [(0.0, 0.0), (200.0, 0.0), (200.0, 260.0), (0.0, 260.0)],
+        "robot_occlusion_box_mm": None,
+        "mat_origin_robot_mm": (150.0, -130.0),
+        "mat_rot_deg": 0.0,
+        "mat_y_flip": False,
+        "z_table_mm": 0.0,
+        "z_safe_mm": 130.0,
+        "r_max_mm": 440.0,
+        "z_min_mm": 5.0,
+        "block_mm": 20.0,
+        "nominal_piece_mm": 20.0,
+        "min_piece_mm": 12.0,
+        "use_vacuum_sensor": False,
+        "detect_overlapped": False,
+        "target_center_mat_mm": (175.0, 25.0),
+    })
+    return sim
+
+
+def _robot_to_mat_xy(xr: float, yr: float, cfg: dict) -> tuple[float, float]:
+    """Inversa exacta de `mat_to_robot_xy` (robot mm -> plancha mm)."""
+    ang = math.radians(cfg["mat_rot_deg"])
+    c, s = math.cos(ang), math.sin(ang)
+    ox, oy = cfg["mat_origin_robot_mm"]
+    dx, dy = xr - ox, yr - oy
+    xm = c * dx + s * dy
+    yf = -s * dx + c * dy
+    ym = -yf if cfg.get("mat_y_flip", False) else yf
+    return float(xm), float(ym)
+
+
+def _quintic_s(u: float) -> float:
+    return 10.0 * u ** 3 - 15.0 * u ** 4 + 6.0 * u ** 5
+
+
+def _parse_nums(text: str) -> list[float]:
+    return [float(x) for x in re.findall(r"[-+]?\d*\.?\d+", text)]
 
 
 def _dh(theta: float, d: float, a: float, alpha: float) -> np.ndarray:
@@ -180,10 +227,17 @@ def _extract_real_textures(side_px: int, mat_w: int, mat_h: int) -> tuple[np.nda
         if len(pieces) == 3:
             break
 
-    # Extraer parche limpio de la plancha verde DASA (franja superior sin piezas)
+    # Extraer parche limpio de la plancha verde DASA (franja superior sin piezas ni marcas blancas)
     h_im, w_im = img.shape[:2]
     mat_patch = img[int(h_im * 0.04) : int(h_im * 0.16), int(w_im * 0.14) : int(w_im * 0.88)]
-    mat_tex = cv2.resize(mat_patch, (mat_w, mat_h), interpolation=cv2.INTER_AREA) if mat_patch.size > 0 else None
+    if mat_patch.size > 0:
+        mp_lab = cv2.cvtColor(mat_patch, cv2.COLOR_BGR2LAB)
+        med_bgr = np.median(mat_patch.reshape(-1, 3), axis=0).astype(np.uint8)
+        mat_patch = mat_patch.copy()
+        mat_patch[mp_lab[:, :, 0] > 145] = med_bgr
+        mat_tex = cv2.resize(mat_patch, (mat_w, mat_h), interpolation=cv2.INTER_AREA)
+    else:
+        mat_tex = None
     return mat_tex, pieces
 
 
@@ -209,7 +263,7 @@ class DigitalTwin:
         self.vacuum_on = False
         self.tool_do: dict[int, int] = {1: 0, 2: 0}
         self.ctrl_do: dict[int, int] = {}
-        self.trail: list[np.ndarray] = []
+        self.trail: deque[np.ndarray] = deque(maxlen=300)
         self.collisions: list[str] = []
         self.max_dq_deg = 0.0
         self.last_cmd = "Init"
@@ -217,11 +271,11 @@ class DigitalTwin:
         # Texturas reales extraidas de `TP Final/fotos_piezas/` (con respaldo procedural)
         w_mm, h_mm = cfg["mat_size_mm"]
         self.W_mat, self.H_mat = int(w_mm * PX_PER_MM), int(h_mm * PX_PER_MM)
-        side_px = int(cfg["block_mm"] * PX_PER_MM)
-        real_mat, real_pieces = _extract_real_textures(side_px, self.W_mat, self.H_mat)
+        self.side_px = int(cfg.get("nominal_piece_mm", cfg["block_mm"]) * PX_PER_MM)
+        real_mat, real_pieces = _extract_real_textures(self.side_px, self.W_mat, self.H_mat)
         self.using_real_photos = bool(real_pieces)
         self.mat_tex = self._build_mat_texture(real_mat)
-        self.cube_textures = self._load_cube_textures(real_pieces, side_px)
+        self.cube_textures = self._load_cube_textures(real_pieces, self.side_px)
         self.cube_colors = [tuple(int(v) for v in np.median(t.reshape(-1, 3), axis=0)) for t in self.cube_textures]
         self.cam_dst_pts = np.array([[95, 70], [725, 82], [755, 575], [60, 560]], np.float64)
         self.cam_size = (820, 640)
@@ -231,6 +285,10 @@ class DigitalTwin:
             np.array([[0, 0], [self.W_mat, 0], [self.W_mat, self.H_mat], [0, self.H_mat]], np.float32),
             self.cam_dst_pts.astype(np.float32),
         )
+        self._cam_mask = cv2.warpPerspective(
+            np.full((self.H_mat, self.W_mat), 255, np.uint8), self.H_matpx_to_cam, self.cam_size
+        ) > 127
+        self._cube_mask_src = np.full((self.side_px, self.side_px), 255, np.uint8)
 
         self.cubes: list[dict[str, Any]] = []
         self.held_idx: int | None = None
@@ -281,7 +339,8 @@ class DigitalTwin:
         while len(pts) < 3:
             xm, ym = float(rng.uniform(30, w_mm - 30)), float(rng.uniform(35, h_mm - 35))
             xr, yr = mat_to_robot_xy(xm, ym, self.cfg)
-            if math.hypot(xr, yr) < 215.0:  # Limite fisico J3=-154 deg del URDF en pick vertical (z=19 mm)
+            r_xy = math.hypot(xr, yr)
+            if not (215.0 <= r_xy <= float(self.cfg["r_max_mm"]) - 15.0):  # Limite fisico J3=-154 deg y alcance maximo
                 continue
             if abs(xm - tcx) < 42 and abs(ym - tcy) < 42:
                 continue
@@ -313,24 +372,22 @@ class DigitalTwin:
         """Renderiza la mesa (con texturas reales si existen) y proyecta a la camara virtual."""
         top = self.mat_tex.copy()
         if include_cubes:
-            ox, oy = self.cfg["mat_origin_robot_mm"]
-            side_px = int(self.cfg["block_mm"] * PX_PER_MM)
+            side_px = self.side_px
             with self.lock:
                 cubes_snap = sorted(enumerate(self.cubes), key=lambda it: it[1]["z"])
             for idx, c in cubes_snap:
-                xm, ym = c["x"] - ox, c["y"] - oy
+                xm, ym = _robot_to_mat_xy(c["x"], c["y"], self.cfg)
                 cx, cy = xm * PX_PER_MM, ym * PX_PER_MM
                 tex = self.cube_textures[idx]
                 M = cv2.getRotationMatrix2D((side_px / 2.0, side_px / 2.0), -c["angle"], 1.0)
                 M[0, 2] += cx - side_px / 2.0
                 M[1, 2] += cy - side_px / 2.0
                 warped_cube = cv2.warpAffine(tex, M, (self.W_mat, self.H_mat), borderValue=(0, 0, 0))
-                mask = cv2.warpAffine(np.full((side_px, side_px), 255, np.uint8), M, (self.W_mat, self.H_mat))
-                top[mask > 127] = warped_cube[mask > 127]
+                mask = cv2.warpAffine(self._cube_mask_src, M, (self.W_mat, self.H_mat)) > 127
+                top[mask] = warped_cube[mask]
         bg = np.full((self.cam_size[1], self.cam_size[0], 3), (38, 42, 46), np.uint8)
         warped = cv2.warpPerspective(top, self.H_matpx_to_cam, self.cam_size)
-        mask = cv2.warpPerspective(np.full((self.H_mat, self.W_mat), 255, np.uint8), self.H_matpx_to_cam, self.cam_size)
-        bg[mask > 127] = warped[mask > 127]
+        bg[self._cam_mask] = warped[self._cam_mask]
         return bg
 
     def export_virtual_camera_files(self) -> None:
@@ -357,7 +414,7 @@ class DigitalTwin:
         tcp = self.kin.fk(self.q_deg, include_tool=True)
         self.vacuum_on = on
         if on and self.held_idx is None:
-            for idx, c in enumerate(self.cubes):
+            for idx, c in sorted(enumerate(self.cubes), key=lambda it: -it[1]["z"]):
                 d_xy = math.hypot(tcp[0] - c["x"], tcp[1] - c["y"])
                 d_z = abs(tcp[2] - (c["z"] + h))
                 if d_xy <= 14.0 and d_z <= 12.0:
@@ -393,14 +450,18 @@ class DigitalTwin:
             steps: list[list[float]] = []
             if kind in ("joint", "movj_pose"):
                 q_end = list(target) if kind == "joint" else self.kin.ik(target, q_near=q_start)
-                if q_end is not None:
-                    dur = max(0.08, max(abs(a - b) for a, b in zip(q_end, q_start)) / (1.2 * speed * self.sim_speed))
+                if q_end is None:
+                    with self.lock:
+                        self.collisions.append("IK sin solucion en MovJ")
+                else:
+                    deltas = [
+                        _wrap_deg(b - a) if (lo <= -359 and lo <= a + _wrap_deg(b - a) <= hi) else (b - a)
+                        for a, b, (lo, hi) in zip(q_start, q_end, JOINT_LIM_DEG)
+                    ]
+                    dur = max(0.08, max(abs(d) for d in deltas) / (1.2 * speed * self.sim_speed))
                     n = max(4, int(dur / 0.025))
                     # Polinomio quintico reposo-a-reposo (Craig Cap. 7 / jtraj): s(u) = 10u^3 - 15u^4 + 6u^5
-                    steps = [
-                        [a + (b - a) * (10 * (k / n) ** 3 - 15 * (k / n) ** 4 + 6 * (k / n) ** 5) for a, b in zip(q_start, q_end)]
-                        for k in range(1, n + 1)
-                    ]
+                    steps = [[a + d * _quintic_s(k / n) for a, d in zip(q_start, deltas)] for k in range(1, n + 1)]
             elif kind == "movl_pose":
                 p_start = self.kin.fk(q_start, include_tool=True)
                 dist = float(np.linalg.norm(np.array(target[:3]) - np.array(p_start[:3])))
@@ -408,10 +469,9 @@ class DigitalTwin:
                 n = max(4, int(dur / 0.025))
                 q_prev = q_start
                 for k in range(1, n + 1):
-                    u = k / n
-                    t = 10 * u ** 3 - 15 * u ** 4 + 6 * u ** 5
+                    t = _quintic_s(k / n)
                     p_k = [p_start[i] + (target[i] - p_start[i]) * t for i in range(3)] + [
-                        p_start[i] + _wrap_deg(target[i] - p_start[i]) * t for i in range(3, 6)
+                        _wrap_deg(p_start[i] + _wrap_deg(target[i] - p_start[i]) * t) for i in range(3, 6)
                     ]
                     q_k = self.kin.ik(p_k, q_near=q_prev)
                     if q_k is None:
@@ -436,8 +496,6 @@ class DigitalTwin:
                     if p_tcp[2] < float(self.cfg["z_table_mm"]) - 1.0:
                         self.collisions.append(f"Colision mesa Z={p_tcp[2]:.1f} mm")
                     self.trail.append(np.array(p_tcp[:3]))
-                    if len(self.trail) > 300:
-                        self.trail.pop(0)
                 time.sleep(0.015)
 
             with self.lock:
@@ -449,9 +507,12 @@ class DigitalTwin:
         tx, ty = mat_to_robot_xy(*self.cfg["target_center_mat_mm"], self.cfg)
         hs = self.cfg["target_square_mm"] / 2.0
         with self.lock:
-            return sum(1 for c in self.cubes if abs(c["x"] - tx) <= hs and abs(c["y"] - ty) <= hs)
+            return sum(
+                1 for i, c in enumerate(self.cubes)
+                if i != self.held_idx and abs(c["x"] - tx) <= hs and abs(c["y"] - ty) <= hs
+            )
 
-    def cam_panel_to_robot(self, px: int, py: int, panel_box: tuple[int, int, int, int] = (770, 10, 460, 340)) -> tuple[float, float] | None:
+    def cam_panel_to_robot(self, px: int, py: int, panel_box: tuple[int, int, int, int] = CAM_PANEL_BOX) -> tuple[float, float] | None:
         """Convierte un pixel del panel de camara virtual a coordenadas (x, y) del robot (mm)."""
         x0, y0, pw, ph = panel_box
         if not (x0 <= px < x0 + pw and y0 <= py < y0 + ph):
@@ -505,7 +566,7 @@ class DigitalTwin:
                 self.enabled, self.robot_mode = False, 4
             return ok()
         if low == "speedfactor":
-            nums = [float(x) for x in re.findall(r"[-+]?\d*\.?\d+", args_s)]
+            nums = _parse_nums(args_s)
             if nums:
                 with self.lock:
                     self.speed_factor = int(max(1, min(100, nums[0])))
@@ -526,7 +587,7 @@ class DigitalTwin:
                 p = self.kin.fk(self.q_deg, include_tool=True)
             return ok(",".join(f"{v:.2f}" for v in p))
         if low == "positivekin":
-            nums = [float(x) for x in re.findall(r"[-+]?\d*\.?\d+", args_s)]
+            nums = _parse_nums(args_s)
             if len(nums) < 6:
                 return f"-20000,{{}},{cmd};"
             # tool=0 devuelve brida (Link6), coherente con check_dh_firmware()
@@ -534,7 +595,7 @@ class DigitalTwin:
             p = self.kin.fk(nums[:6], include_tool=(tool_idx != 0))
             return ok(",".join(f"{v:.2f}" for v in p))
         if low == "inversekin":
-            nums = [float(x) for x in re.findall(r"[-+]?\d*\.?\d+", args_s)]
+            nums = _parse_nums(args_s)
             if len(nums) < 6:
                 return f"-20000,{{}},{cmd};"
             with self.lock:
@@ -548,14 +609,16 @@ class DigitalTwin:
             mj = re.search(r"joint=\{([^}]+)\}", args_s)
             mp = re.search(r"pose=\{([^}]+)\}", args_s)
             if mj:
-                vals = [float(v) for v in mj.group(1).split(",")]
-                return ok(str(self.enqueue_motion("joint", vals[:6])))
+                vals = _parse_nums(mj.group(1))
+                return ok(str(self.enqueue_motion("joint", vals[:6]))) if len(vals) >= 6 else f"-20000,{{}},{cmd};"
             if mp:
-                vals = [float(v) for v in mp.group(1).split(",")]
+                vals = _parse_nums(mp.group(1))
+                if len(vals) < 6:
+                    return f"-20000,{{}},{cmd};"
                 return ok(str(self.enqueue_motion("movj_pose" if low == "movj" else "movl_pose", vals[:6])))
             return f"-20000,{{}},{cmd};"
         if low in ("tooldo", "tooldoinstant", "do", "doinstant"):
-            nums = [int(float(x)) for x in re.findall(r"[-+]?\d*\.?\d+", args_s)]
+            nums = [int(x) for x in _parse_nums(args_s)]
             if len(nums) >= 2:
                 idx, val = nums[0], nums[1]
                 with self.lock:
@@ -614,7 +677,6 @@ def _project_pts(pts3d: np.ndarray, yaw_deg: float, pitch_deg: float, dist: floa
 
 
 def render_dashboard(twin: DigitalTwin, yaw: float = -40.0, pitch: float = 30.0, dist: float = 760.0) -> np.ndarray:
-    W3, H3, WR = 760, 640, 480
     canvas = np.full((H3, W3 + WR, 3), (24, 27, 32), np.uint8)
     v3d = canvas[:, :W3]
 
@@ -698,13 +760,19 @@ def render_dashboard(twin: DigitalTwin, yaw: float = -40.0, pitch: float = 30.0,
 
 def run_self_test(n_seeds: int = 10) -> int:
     """Bateria de robustez: N escenas aleatorias (vision+IK+apilado) + tests negativos de seguridad."""
-    twin = DigitalTwin(CFG, seed=1, sim_speed=25.0)
-    ctrl = DobotController(CFG, dry_run=True)
+    sim_cfg = build_sim_cfg()
+    twin = DigitalTwin(sim_cfg, seed=1, sim_speed=25.0)
+    ctrl = DobotController(sim_cfg, dry_run=True)
     ok_all = True
-    pos_errs, max_dq_all = [], 0.0
+    pos_errs: list[float] = []
+    max_dq_all, total_col = 0.0, 0
 
     # 1. Tests negativos de seguridad (limites de espacio de trabajo y deteccion < 3 piezas)
-    bad_poses = [("r<r_min", (40, 0, 100)), ("r>r_max", (460, 0, 100)), ("z<z_min", (250, 0, 2))]
+    bad_poses = [
+        ("r<r_min", (sim_cfg["r_min_mm"] - 20.0, 0.0, 100.0)),
+        ("r>r_max", (sim_cfg["r_max_mm"] + 20.0, 0.0, 100.0)),
+        ("z<z_min", (250.0, 0.0, sim_cfg["z_min_mm"] - 3.0)),
+    ]
     for label, p in bad_poses:
         try:
             ctrl.validate_pose(*p)
@@ -712,19 +780,20 @@ def run_self_test(n_seeds: int = 10) -> int:
             ok_all = False
         except ValueError:
             pass
-    empty_det = detect_blocks(twin.render_virtual_camera(False), twin.H_cam_to_mat, CFG)
+    empty_det = detect_blocks(twin.render_virtual_camera(False), twin.H_cam_to_mat, sim_cfg)
     if len(empty_det) != 0:
         print(f"[FAIL] Mesa vacia detecto {len(empty_det)} falsos positivos")
         ok_all = False
 
     # 2. Estres sobre N semillas aleatorias (vision + MovJ/MovL quinticos + apilado 3/3)
-    h, z_safe = CFG["block_mm"], CFG["z_safe_mm"]
-    z_pick = CFG["z_table_mm"] + h - CFG["z_pick_offset_mm"]
-    tx, ty = mat_to_robot_xy(*CFG["target_center_mat_mm"], CFG)
+    h, z_safe = sim_cfg["block_mm"], sim_cfg["z_safe_mm"]
+    z_pick = sim_cfg["z_table_mm"] + h - sim_cfg["z_pick_offset_mm"]
+    tx, ty = mat_to_robot_xy(*sim_cfg["target_center_mat_mm"], sim_cfg)
+    q_h = ",".join(f"{v:.2f}" for v in sim_cfg["q_home_deg"])
     for seed in range(1, n_seeds + 1):
         twin.reset_cubes(seed)
         gt = [(c["x"], c["y"]) for c in twin.cubes]
-        blocks = detect_blocks(twin.render_virtual_camera(True), twin.H_cam_to_mat, CFG)
+        blocks = detect_blocks(twin.render_virtual_camera(True), twin.H_cam_to_mat, sim_cfg)
         if len(blocks) != 3:
             print(f"[FAIL] Seed {seed}: detectados {len(blocks)}/3")
             ok_all = False
@@ -733,10 +802,9 @@ def run_self_test(n_seeds: int = 10) -> int:
             pos_errs.append(min(math.hypot(b["x_mm"] - gx, b["y_mm"] - gy) for gx, gy in gt))
         twin.handle_command("EnableRobot()")
         twin.handle_command("SpeedFactor(100)")
-        q_h = ",".join(f"{v:.2f}" for v in CFG["q_home_deg"])
         twin.handle_command(f"MovJ(joint={{{q_h}}})")
         for i, b in enumerate(blocks, 1):
-            z_pl = CFG["z_table_mm"] + i * h + CFG["z_place_clearance_mm"]
+            z_pl = sim_cfg["z_table_mm"] + i * h + sim_cfg["z_place_clearance_mm"]
             bx, by, ang = b["x_mm"], b["y_mm"], b["angle_deg"]
             for c in (
                 f"MovJ(pose={{{bx:.2f},{by:.2f},{z_safe:.2f},180,0,0}})",
@@ -753,16 +821,19 @@ def run_self_test(n_seeds: int = 10) -> int:
         while twin.robot_mode == 7 or not twin.cmd_q.empty():
             time.sleep(0.02)
         max_dq_all = max(max_dq_all, twin.max_dq_deg)
+        total_col += len(twin.collisions)
         if twin.stacked_count() != 3 or twin.collisions or twin.max_dq_deg > 45.0:
             print(f"[FAIL] Seed {seed}: apilados={twin.stacked_count()}/3 col={len(twin.collisions)} max_dq={twin.max_dq_deg:.1f}")
             ok_all = False
 
     twin._stop.set()
     status = "PASS" if ok_all else "FAIL"
+    mean_err = float(np.mean(pos_errs)) if pos_errs else float("nan")
+    max_err = float(np.max(pos_errs)) if pos_errs else float("nan")
     print(
         f"[SELF-TEST {status}] {n_seeds} semillas + 4 tests negativos | "
-        f"err_vision_medio={np.mean(pos_errs):.2f} mm (max {np.max(pos_errs):.2f} mm) | "
-        f"max_salto_IK={max_dq_all:.1f} deg | colisiones=0"
+        f"err_vision_medio={mean_err:.2f} mm (max {max_err:.2f} mm) | "
+        f"max_salto_IK={max_dq_all:.1f} deg | colisiones={total_col}"
     )
     return 0 if ok_all else 1
 
@@ -788,7 +859,7 @@ def main() -> None:
             print("[GEMELO] Reset OK:", s.recv(256).decode().strip())
         return
 
-    twin = DigitalTwin(CFG, seed=args.seed, sim_speed=args.sim_speed)
+    twin = DigitalTwin(build_sim_cfg(), seed=args.seed, sim_speed=args.sim_speed)
     server = DobotV4Server(args.host, args.port, twin)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"[GEMELO] Servidor Dobot V4 activo en {args.host}:{args.port} | fotos_reales={twin.using_real_photos} ({PHOTOS_DIR})")
@@ -796,6 +867,7 @@ def main() -> None:
 
     try:
         if args.headless:
+            cv2.imwrite(str(BASE_DIR / "gemelo_snapshot.png"), render_dashboard(twin))
             while True:
                 time.sleep(0.2)
         else:

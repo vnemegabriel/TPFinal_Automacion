@@ -8,16 +8,20 @@ fprintf('=== DOBOT MAGICIAN E6 (URDF + Robotics Toolbox) ===\n');
 disp(robot);
 
 %% 1. Verificacion FK contra el URDF oficial (sin tool)
-rng(42);
-err_urdf = zeros(1, 5);
-robot_flange = SerialLink(robot.links, 'name', 'E6_flange');
-for k = 1:5
-    q = (rand(1,6) - 0.5) * 2;
-    Tu = getTransform(urdf_robot, q, 'Link6', 'base_link');
-    Ts = double(robot_flange.fkine(q));
-    err_urdf(k) = norm(Tu(1:3,4)*1000 - Ts(1:3,4));
+if ~isempty(urdf_robot)
+    rng(42);
+    err_urdf = zeros(1, 5);
+    robot_flange = SerialLink(robot.links, 'name', 'E6_flange');
+    for k = 1:5
+        q = (rand(1,6) - 0.5) * 2;
+        Tu = getTransform(urdf_robot, q, 'Link6', 'base_link');
+        Ts = double(robot_flange.fkine(q));
+        err_urdf(k) = norm(Tu(1:3,4)*1000 - Ts(1:3,4));
+    end
+    fprintf('Error FK SerialLink vs URDF oficial (5 poses): max = %.4f mm\n', max(err_urdf));
+else
+    fprintf('URDF no disponible: se omite verificacion cruzada con importrobot.\n');
 end
-fprintf('Error FK SerialLink vs URDF oficial (5 poses): max = %.4f mm\n', max(err_urdf));
 
 %% 2. Verificacion FK -> IK en posicion de reposo y pose de trabajo
 T_home = double(robot.fkine(cfg.q_home));
@@ -35,7 +39,8 @@ for i = 1:N
     P(i,:) = T(1:3,4)';
 end
 r_xy = hypot(P(:,1), P(:,2));
-safe_mask = P(:,3) >= cfg.z_min & P(:,3) <= 350 & r_xy >= cfg.r_min_mm & ...
+safe_mask = P(:,3) >= cfg.z_min & P(:,3) <= 350 & ...
+            r_xy >= cfg.r_min_mm & r_xy <= cfg.r_max_mm & ...
             P(:,1) >= cfg.mat_x(1) & P(:,1) <= cfg.mat_x(2) & ...
             P(:,2) >= cfg.mat_y(1) & P(:,2) <= cfg.mat_y(2);
 
@@ -55,12 +60,14 @@ xlabel('X [mm]'); ylabel('Y [mm]'); zlabel('Z [mm]'); title('Espacio de Trabajo 
 subplot(1,2,2); hold on; grid on; axis equal;
 scatter(P(P(:,3)>=0,1), P(P(:,3)>=0,2), 4, [0.75 0.82 0.9], 'filled');
 rectangle('Position', [mx(1), my(1), diff(mx), diff(my)], 'EdgeColor', [0.1 0.5 0.2], 'LineWidth', 2);
-rectangle('Position', [tc(1)-hs, tc(2)-hs, 2*hs, 2*hs], 'EdgeColor', 'r', 'FaceColor', [1 0.3 0.3 0.35], 'LineWidth', 1.5);
+patch([tc(1)-hs tc(1)+hs tc(1)+hs tc(1)-hs], [tc(2)-hs tc(2)-hs tc(2)+hs tc(2)+hs], ...
+      [0.9 0.2 0.2], 'EdgeColor', 'r', 'FaceAlpha', 0.35, 'LineWidth', 1.5);
 th = linspace(0, 2*pi, 100);
 plot(cfg.r_min_mm*cos(th), cfg.r_min_mm*sin(th), 'k--');
 plot(cfg.r_max_mm*cos(th), cfg.r_max_mm*sin(th), 'b--');
 xlabel('X [mm]'); ylabel('Y [mm]'); title('Vista Superior (XY) y Limites Seguros');
 exportgraphics(f1, fullfile(fig_dir, 'parte1_espacio_trabajo.png'), 'Resolution', 150);
+close(f1);
 
 %% 4. Modelo simbolico con medidas genericas y sensibilidad a errores
 syms q1 q2 q3 q4 q5 q6 d1 a2 a3 d4 d5 d6 Ltool real
@@ -112,4 +119,5 @@ bar(errs, [rms_e; max_e]'); grid on;
 xlabel('Error por parametro [mm]'); ylabel('Error TCP [mm]');
 title('Error Total en el Efector Final'); legend('RMS','Peor caso','Location','northwest');
 exportgraphics(f2, fullfile(fig_dir, 'parte1_sensibilidad_simbolica.png'), 'Resolution', 150);
+close(f2);
 fprintf('Parte 1 finalizada. Figuras guardadas en %s\n', fig_dir);

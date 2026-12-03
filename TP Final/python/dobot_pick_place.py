@@ -81,7 +81,8 @@ class MockDobot:
     def ToolDI(self, idx): return ("No error", "1", f"ToolDI({idx})")
     def DI(self, idx): return ("No error", "1", f"DI({idx})")
     def RobotMode(self): return ("No error", "5", "RobotMode()")
-    def PositiveKin(self, *q): return "0,{-133.0,0.0,616.86,0.0,0.0,0.0},PositiveKin();"
+    def GetPose(self, user=0, tool=0): return ("No error", "0.0,0.0,130.0,180.0,0.0,0.0", "GetPose()")
+    def PositiveKin(self, *q): return ("No error: The command has been delivered successfully.", "-133.0,0.0,616.86,0.0,0.0,0.0", "PositiveKin()")
     def InverseKin(self, *p): return ("No error: The command has been delivered successfully.", "0,0,0,0,0,0", "InverseKin()")
 
 
@@ -98,17 +99,21 @@ class DobotController:
             from DobotTCP import Dobot
             self.bot = Dobot(self.cfg["robot_ip"], self.cfg["robot_port"])
         self.bot.Connect()
-        self.bot.SetWaitForMotion(True)
-        self.bot.SetRaiseOnError(True)
-        self.bot.ClearError()
-        if not self.dry_run:
-            time.sleep(0.3)
-            mode = int(self.bot.RobotMode()[1])
-            if mode == 4:
+        try:
+            self.bot.SetWaitForMotion(True)
+            self.bot.SetRaiseOnError(True)
+            self.bot.ClearError()
+            if not self.dry_run:
+                time.sleep(0.3)
+                if int(self.bot.RobotMode()[1]) == 4:
+                    self.bot.EnableRobot()
+            else:
                 self.bot.EnableRobot()
-        else:
-            self.bot.EnableRobot()
-        self.bot.SpeedFactor(int(self.cfg["speed_factor"]))
+            self.bot.SpeedFactor(int(self.cfg["speed_factor"]))
+        except Exception:
+            self.bot.Disconnect()
+            self.bot = None
+            raise
         return self
 
     def __exit__(self, *_exc):
@@ -141,9 +146,18 @@ class DobotController:
         rx, ry, rz = self.cfg["tool_rpy_deg"]
         return f"pose={{{x:.2f},{y:.2f},{z:.2f},{rx:.2f},{ry:.2f},{rz + rz_offset:.2f}}}"
 
-    def go_home(self) -> None:
-        q = ",".join(f"{v:.2f}" for v in self.cfg["q_home_deg"])
+    def _z_pick(self, level: int = 1) -> float:
+        return float(self.cfg["z_table_mm"] + level * self.cfg["block_mm"] - self.cfg["z_pick_offset_mm"])
+
+    def _z_place(self, stack_idx: int) -> float:
+        return float(self.cfg["z_table_mm"] + stack_idx * self.cfg["block_mm"] + self.cfg["z_place_clearance_mm"])
+
+    def _move_joint(self, q_deg: list[float]) -> None:
+        q = ",".join(f"{v:.2f}" for v in q_deg)
         self.bot.MovJ(f"joint={{{q}}}")
+
+    def go_home(self) -> None:
+        self._move_joint(self.cfg["q_home_deg"])
 
     def park_for_camera(self) -> None:
         if not self.dry_run:
@@ -151,12 +165,11 @@ class DobotController:
                 p = [float(v) for v in self.bot.GetPose()[1].split(",")]
                 z_safe = float(self.cfg["z_safe_mm"])
                 if p[2] < z_safe - 15.0:
-                    self.bot.MovL(f"pose={{{p[0]:.2f},{p[1]:.2f},{z_safe:.2f},180.00,0.00,{p[5]:.2f}}}")
+                    self.bot.MovL(f"pose={{{p[0]:.2f},{p[1]:.2f},{z_safe:.2f},{p[3]:.2f},{p[4]:.2f},{p[5]:.2f}}}")
             except Exception:
                 pass
-        q = ",".join(f"{v:.2f}" for v in self.cfg["q_park_deg"])
         print("Moviendo brazo fuera de la tabla para captura limpia...")
-        self.bot.MovJ(f"joint={{{q}}}")
+        self._move_joint(self.cfg["q_park_deg"])
         if not self.dry_run:
             time.sleep(0.3)
 
@@ -179,17 +192,16 @@ class DobotController:
         ok = isinstance(resp, tuple) and str(resp[0]).startswith("No error")
         return ok, (str(resp[0]) if isinstance(resp, tuple) else str(resp))
 
-    def check_plan_ik(self, blocks: list[dict]) -> list[dict]:
+    def check_plan_ik(self, blocks: list[dict], start_stack_idx: int = 0) -> list[dict]:
         """Pre-valida alcance y cinematica inversa (InverseKin) antes de mover el brazo."""
-        h = self.cfg["block_mm"]
         z_safe = self.cfg["z_safe_mm"]
-        z_pick = self.cfg["z_table_mm"] + h - self.cfg["z_pick_offset_mm"]
+        z_pick = self._z_pick(1)
         tx, ty = mat_to_robot_xy(*self.cfg["target_center_mat_mm"], self.cfg)
         ok_blocks: list[dict] = []
         print("Pre-validacion InverseKin (sin mover el robot):")
         for idx, b in enumerate(blocks, 1):
             bx, by, ang = b["x_mm"], b["y_mm"], b["angle_deg"]
-            z_place = self.cfg["z_table_mm"] + (len(ok_blocks) + 1) * h + self.cfg["z_place_clearance_mm"]
+            z_place = self._z_place(start_stack_idx + len(ok_blocks) + 1)
             checks = [
                 ("pick_safe", bx, by, z_safe, 0.0),
                 ("pick", bx, by, z_pick, ang),
@@ -234,7 +246,7 @@ class DobotController:
         z_safe = self.cfg["z_safe_mm"]
         use_sensor = (not self.dry_run) and self.cfg.get("use_vacuum_sensor", True)
         if not use_sensor:
-            z_pick = self.cfg["z_table_mm"] + h - self.cfg["z_pick_offset_mm"]
+            z_pick = self._z_pick(1)
             self.bot.MovJ(self._pose_str(bx, by, z_safe))
             self.bot.MovL(self._pose_str(bx, by, z_pick, ang))
             self.vacuum(True)
@@ -255,8 +267,8 @@ class DobotController:
                 self.bot.MovJ(self._pose_str(px, py, z_safe))
 
             # Descenso fino cada ~4.5 mm desde nivel superior hasta nivel 1 (maneja piezas apiladas Y inclinadas)
-            z_top = self.cfg["z_table_mm"] + top_level * h - self.cfg["z_pick_offset_mm"]
-            z_bot = self.cfg["z_table_mm"] + h - self.cfg["z_pick_offset_mm"] - extra_z
+            z_top = self._z_pick(top_level)
+            z_bot = self._z_pick(1) - extra_z
             n_steps = max(2, int(np.ceil((z_top - z_bot) / 4.5)) + 1)
             z_levels = np.linspace(z_top, z_bot, n_steps)
 
@@ -304,9 +316,8 @@ class DobotController:
         return False, 0
 
     def place_piece(self, tx: float, ty: float, stack_idx: int) -> None:
-        h = self.cfg["block_mm"]
         z_safe = self.cfg["z_safe_mm"]
-        z_place = self.cfg["z_table_mm"] + stack_idx * h + self.cfg["z_place_clearance_mm"]
+        z_place = self._z_place(stack_idx)
         self.bot.MovJ(self._pose_str(tx, ty, z_safe))
         self.bot.MovL(self._pose_str(tx, ty, z_place))
         self.vacuum(False)
@@ -314,8 +325,7 @@ class DobotController:
 
     def stack_blocks(self, blocks: list[dict], start_stack_idx: int = 0, rescan_roi_fn=None) -> tuple[int, bool]:
         """Apila bloques; maneja apiladas (re-agarre), superpuestas (ROI rapido sin salir del plano) y zona objetivo."""
-        h = self.cfg["block_mm"]
-        z_pick = self.cfg["z_table_mm"] + h - self.cfg["z_pick_offset_mm"]
+        z_pick = self._z_pick(1)
         tcx, tcy = self.cfg["target_center_mat_mm"]
         tx, ty = mat_to_robot_xy(tcx, tcy, self.cfg)
         sx, sy = mat_to_robot_xy(*self.cfg.get("staging_mat_mm", (170.0, 120.0)), self.cfg)
@@ -336,7 +346,7 @@ class DobotController:
             in_tgt = bool(b.get("in_target_zone", False))
             probe_lvl = self.cfg.get("max_stack_probe", 2)
             while True:
-                z_place_next = self.cfg["z_table_mm"] + (stack_idx + 1) * h + self.cfg["z_place_clearance_mm"]
+                z_place_next = self._z_place(stack_idx + 1)
                 tag = " [EN OBJETIVO]" if in_tgt else (" [SUPERPUESTA]" if is_ov else "")
                 print(f"[Bloque {idx}/{len(queue)}{tag}] Pick ({bx:.1f}, {by:.1f}, z~{z_pick:.1f}) -> Stack #{stack_idx + 1} ({tx:.1f}, {ty:.1f}, {z_place_next:.1f}) mm")
                 ok, picked_lvl = self.pick_piece(bx, by, ang, max_level=probe_lvl)
@@ -356,10 +366,9 @@ class DobotController:
                         print(f"  -> Re-escaneo rapido por ROI en ({xm:.0f}, {ym:.0f}) mm sin retirar el brazo...")
                         sub_blocks = rescan_roi_fn(xm, ym)
                         if sub_blocks:
-                            sub_ok = self.check_plan_ik(sub_blocks)
+                            sub_ok = self.check_plan_ik(sub_blocks, start_stack_idx=stack_idx)
                             for sb in reversed(sub_ok):
                                 queue.insert(idx, sb)
-                            break
                         break
                     print("  -> Pieza superior retirada cerca de zona objetivo: retirando brazo para re-escaneo completo.")
                     needs_rescan = True
@@ -385,15 +394,23 @@ def check_dh_firmware(cfg: dict, dry_run: bool) -> None:
         bot = Dobot(cfg["robot_ip"], cfg["robot_port"])
         bot.Connect()
         try:
-            resp = str(bot.PositiveKin(0, 0, 0, 0, 0, 0))
+            resp = bot.PositiveKin(0, 0, 0, 0, 0, 0)
         finally:
             bot.Disconnect()
-    nums = [float(x) for x in re.findall(r"[-+]?\d*\.\d+|[-+]?\d+", resp)]
+    pose_str = resp[1] if isinstance(resp, tuple) and len(resp) > 1 else str(resp)
+    nums = [float(x) for x in re.findall(r"[-+]?\d*\.\d+|[-+]?\d+", pose_str)]
     p = cfg["urdf_dh_mm"]
     z_urdf = p["d1"] + p["a2"] + p["a3"] + p["d5"]
     x_urdf = -(p["d4"] + p["d6"])
     print(f"PositiveKin(0..0) respuesta: {resp}")
-    print(f"URDF teorico (Link6 en q=0): X={x_urdf:.2f} mm, Y=0.00 mm, Z={z_urdf:.2f} mm (vals={nums[1:7]})")
+    print(f"URDF teorico (Link6 en q=0): X={x_urdf:.2f} mm, Y=0.00 mm, Z={z_urdf:.2f} mm (vals={nums[:6]})")
+
+
+def load_image(path: Path) -> np.ndarray:
+    img = cv2.imread(str(path))
+    if img is None:
+        raise FileNotFoundError(f"No se pudo leer la imagen: {path}")
+    return img
 
 
 def grab_frame(cam_idx: int) -> np.ndarray:
@@ -434,23 +451,24 @@ def main() -> None:
     args = ap.parse_args()
 
     base_dir = Path(__file__).resolve().parent
+    cfg = dict(CFG)
     if args.sim or args.dry_run:
-        CFG["mat_size_mm"] = (200.0, 260.0)
-        CFG["calib_pts_mm"] = [(0.0, 0.0), (200.0, 0.0), (200.0, 260.0), (0.0, 260.0)]
-        CFG["robot_occlusion_box_mm"] = None
-        CFG["mat_origin_robot_mm"] = (150.0, -130.0)
-        CFG["mat_rot_deg"] = 0.0
-        CFG["mat_y_flip"] = False
-        CFG["z_table_mm"] = 0.0
-        CFG["z_safe_mm"] = 130.0
-        CFG["r_max_mm"] = 440.0
-        CFG["z_min_mm"] = 5.0
-        CFG["block_mm"] = 20.0
-        CFG["nominal_piece_mm"] = 20.0
-        CFG["min_piece_mm"] = 12.0
-        CFG["use_vacuum_sensor"] = False
-        CFG["detect_overlapped"] = False
-        CFG["target_center_mat_mm"] = (175.0, 25.0)
+        cfg["mat_size_mm"] = (200.0, 260.0)
+        cfg["calib_pts_mm"] = [(0.0, 0.0), (200.0, 0.0), (200.0, 260.0), (0.0, 260.0)]
+        cfg["robot_occlusion_box_mm"] = None
+        cfg["mat_origin_robot_mm"] = (150.0, -130.0)
+        cfg["mat_rot_deg"] = 0.0
+        cfg["mat_y_flip"] = False
+        cfg["z_table_mm"] = 0.0
+        cfg["z_safe_mm"] = 130.0
+        cfg["r_max_mm"] = 440.0
+        cfg["z_min_mm"] = 5.0
+        cfg["block_mm"] = 20.0
+        cfg["nominal_piece_mm"] = 20.0
+        cfg["min_piece_mm"] = 12.0
+        cfg["use_vacuum_sensor"] = False
+        cfg["detect_overlapped"] = False
+        cfg["target_center_mat_mm"] = (175.0, 25.0)
     if args.sim:
         args.ip, args.live, args.auto = "127.0.0.1", True, True
         args.image = args.image or (base_dir / "virtual_cam.png")
@@ -460,38 +478,41 @@ def main() -> None:
             with socket.create_connection((args.ip, args.port), timeout=3.0) as s:
                 s.sendall(b"ResetTwin()\n")
                 s.recv(256)
-    CFG["robot_ip"] = args.ip
-    CFG["robot_port"] = args.port
-    CFG["gripper_mode"] = args.gripper
-    CFG["speed_factor"] = args.speed
+    cfg["robot_ip"] = args.ip
+    cfg["robot_port"] = args.port
+    cfg["gripper_mode"] = args.gripper
+    cfg["speed_factor"] = args.speed
     calib_path = args.calib if args.calib is not None else (base_dir / "calibration.json")
+    if args.method == "background_diff" and args.bg_image is None:
+        print("[Aviso] --method background_diff sin --bg-image; usando adaptive_contour.")
 
     if args.check_dh:
-        check_dh_firmware(CFG, dry_run=args.dry_run)
+        check_dh_firmware(cfg, dry_run=args.dry_run)
         return
 
     if args.calibrate:
-        img = cv2.imread(str(args.image)) if args.image else grab_frame(CFG["camera_index"])
-        calibrate_interactive(img, CFG, calib_path)
+        img = load_image(args.image) if args.image else grab_frame(cfg["camera_index"])
+        calibrate_interactive(img, cfg, calib_path)
         print(f"Calibracion guardada en {calib_path}")
         return
 
     if args.dry_run:
-        img, H, gt = make_synthetic_scene(CFG)
-        blocks = detect_blocks(img, H, CFG, method=args.method, save_debug=base_dir / "debug_dry_run.png")
-        errs = [np.hypot(b["x_mm"] - g["x_mm"], b["y_mm"] - g["y_mm"]) for b, g in zip(blocks, gt)]
-        print(f"Dry-run vision: {len(blocks)}/3 cubos detectados | error medio = {np.mean(errs):.2f} mm (max {np.max(errs):.2f} mm)")
-        with DobotController(CFG, dry_run=True) as ctrl:
+        img, H, gt = make_synthetic_scene(cfg)
+        blocks = detect_blocks(img, H, cfg, method=args.method, save_debug=base_dir / "debug_dry_run.png")
+        errs = [min(float(np.hypot(b["x_mm"] - g["x_mm"], b["y_mm"] - g["y_mm"])) for g in gt) for b in blocks]
+        err_msg = f"error medio = {np.mean(errs):.2f} mm (max {np.max(errs):.2f} mm)" if errs else "sin detecciones"
+        print(f"Dry-run vision: {len(blocks)}/{len(gt)} cubos detectados | {err_msg}")
+        with DobotController(cfg, dry_run=True) as ctrl:
             ctrl.stack_blocks(blocks)
             print(f"Dry-run Dobot OK ({len(ctrl.bot.log)} comandos ejecutados, 0 errores).")
         return
 
     def capture_and_detect(allow_empty: bool = False, exclude_target: bool = False, roi_mat_mm=None) -> list[dict]:
-        img = cv2.imread(str(args.image)) if args.image else grab_frame(CFG["camera_index"])
-        bg = cv2.imread(str(args.bg_image)) if args.bg_image else None
+        img = load_image(args.image) if args.image else grab_frame(cfg["camera_index"])
+        bg = load_image(args.bg_image) if args.bg_image else None
         H = load_calibration(calib_path)
         blocks = detect_blocks(
-            img, H, CFG, method=args.method, bg_image=bg,
+            img, H, cfg, method=args.method, bg_image=bg,
             save_debug=base_dir / "debug_live.png", exclude_target=exclude_target, roi_mat_mm=roi_mat_mm,
         )
         print(f"Detectadas {len(blocks)} piezas:")
@@ -514,7 +535,7 @@ def main() -> None:
     if args.live:
         use_park = args.image is None and not args.sim and not args.no_park
         max_scans = 8 if (args.image is None and not args.sim) else 1
-        with DobotController(CFG, dry_run=False) as ctrl:
+        with DobotController(cfg, dry_run=False) as ctrl:
             stack_idx = 0
             for scan in range(1, max_scans + 1):
                 if use_park:
@@ -524,7 +545,7 @@ def main() -> None:
                 if not blocks:
                     print(f"Mesa vacia tras {stack_idx} piezas apiladas. Ciclo completo.")
                     break
-                reachable = ctrl.check_plan_ik(blocks)
+                reachable = ctrl.check_plan_ik(blocks, start_stack_idx=stack_idx)
                 if not reachable:
                     print("Ninguna pieza restante es alcanzable segun InverseKin. Finalizando.")
                     break
