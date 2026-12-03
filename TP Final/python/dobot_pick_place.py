@@ -447,6 +447,7 @@ def main() -> None:
         CFG["z_min_mm"] = 5.0
         CFG["block_mm"] = 20.0
         CFG["nominal_piece_mm"] = 20.0
+        CFG["min_piece_mm"] = 12.0
         CFG["use_vacuum_sensor"] = False
         CFG["detect_overlapped"] = False
         CFG["target_center_mat_mm"] = (175.0, 25.0)
