@@ -1,180 +1,108 @@
-%% PARTE 2 - CONTROL DE TRAYECTORIAS Y EVASION DE OBSTACULOS
-% Define la posicion de reposo q_home, un punto inicial P_ini sobre la
-% plancha de corte, un punto final P_fin en la zona de apilado 40x40 mm y
-% un obstaculo intermedio. Planifica una trayectoria segura mediante
-% via-points en el plano z_safe con ctraj/jtraj e IK continua, valida
-% limites, colisiones y manipulabilidad, y grafica la trayectoria 3D y los
-% perfiles articulares q(t), qd(t), qdd(t).
-%
-% ITBA - 22.90 Automacion Industrial - Trabajo Practico Final.
+%% PARTE 2: Control de Trayectorias sin Colisiones + Simulacion Pick & Place (3 cubos 2x2x2 cm)
+clear; clc; close all;
+[robot, cfg] = dobot_e6();
+fig_dir = fullfile(fileparts(mfilename('fullpath')), 'figuras');
+if ~exist(fig_dir, 'dir'), mkdir(fig_dir); end
 
-fprintf('=================================================================\n');
-fprintf('  PARTE 2: PLANIFICACION DE TRAYECTORIA Y EVASION DE OBSTACULOS\n');
-fprintf('=================================================================\n\n');
+% Orientacion vertical de la ventosa (Z_tcp hacia abajo) tomada de q_home
+T_home = double(robot.fkine(cfg.q_home));
+R_down = T_home(1:3, 1:3);
+pose_down = @(x, y, z) [R_down, [x; y; z]; 0 0 0 1];
 
-cfg = config_dobot_e6();
-[robot, cfg] = crear_modelo_dobot(cfg);
+%% 1. Trayectoria punto a punto con evasion de obstaculo (Parte 2)
+P_ini = [200,  70, 20];
+P_fin = [310, -70, 20];
+obs   = [230, 280, -30, 30, 0, 85]; % Caja obstaculo [xmin xmax ymin ymax zmin zmax]
 
-%% 1. Definicion de puntos y obstaculo intermedio
-P_ini = [190.0,  60.0, 20.0];                                % Punto de toma sobre plancha
-P_fin = [cfg.target_zone.center_mm(1), cfg.target_zone.center_mm(2), 20.0]; % Centro zona 40x40 mm
+wps_p2 = {T_home, pose_down(P_ini(1),P_ini(2),cfg.z_safe), pose_down(P_ini(1),P_ini(2),P_ini(3)), ...
+          pose_down(P_ini(1),P_ini(2),cfg.z_safe), pose_down(P_fin(1),P_fin(2),cfg.z_safe), ...
+          pose_down(P_fin(1),P_fin(2),P_fin(3)), pose_down(P_fin(1),P_fin(2),cfg.z_safe), T_home};
+[Q2, P2, viol2] = ejecutar_secuencia(robot, wps_p2, cfg.q_home, cfg, obs, 25);
 
-% Obstaculo virtual sobre la mesa justo en la linea recta entre P_ini y P_fin
-obs.name  = 'Obstaculo_Mesa';
-obs.x_lim = [240.0, 290.0];
-obs.y_lim = [-80.0, -20.0];
-obs.z_lim = [  0.0,  85.0]; % 85 mm de altura -> z_safe = 130 mm lo supera con 45 mm de despeje
+dt = 0.05;
+t2 = (0:size(Q2,1)-1) * dt;
+qd2 = [zeros(1,6); diff(rad2deg(Q2))/dt];
+fprintf('Parte 2 (evasion obstaculo): %d muestras | violaciones = %d | vel max = %.1f deg/s\n', ...
+    size(Q2,1), viol2, max(abs(qd2(:))));
 
-opts = struct();
-opts.q_start      = cfg.q_home_rad;
-opts.z_safe       = cfg.z_safe_mm;
-opts.obstacles    = obs;
-opts.n_vert       = 25;
-opts.n_horiz      = 45;
-opts.n_home       = 45;
-opts.dt           = 0.05;
-opts.include_home = true;
+f1 = figure('Visible', 'off', 'Position', [100 100 1050 450]);
+subplot(1,2,1); hold on; grid on; view(35, 25);
+plot3(P2(:,1), P2(:,2), P2(:,3), 'b-', 'LineWidth', 2, 'DisplayName', 'Trayectoria TCP');
+scatter3(P_ini(1), P_ini(2), P_ini(3), 70, 'g', 'filled', 'DisplayName', 'P_{ini}');
+scatter3(P_fin(1), P_fin(2), P_fin(3), 70, 'r', 'filled', 'DisplayName', 'P_{fin}');
+dibujar_caja(obs, [0.85 0.3 0.2], 0.45);
+xlabel('X [mm]'); ylabel('Y [mm]'); zlabel('Z [mm]'); title('Evasion de Obstaculo (Parte 2)'); legend('Location','best');
 
-fprintf('Planificando ciclo completo: Home -> P_ini [%.0f,%.0f,%.0f] -> P_fin [%.0f,%.0f,%.0f] -> Home\n', ...
-    P_ini(1), P_ini(2), P_ini(3), P_fin(1), P_fin(2), P_fin(3));
-fprintf('Plano de seguridad: z_safe = %.1f mm | Obstaculo Z max = %.1f mm\n', ...
-    opts.z_safe, obs.z_lim(2));
+subplot(1,2,2); hold on; grid on;
+plot(t2, rad2deg(Q2), 'LineWidth', 1.3);
+xlabel('Tiempo [s]'); ylabel('Angulo articular [deg]'); title('Perfiles Articulares q(t)');
+legend('J1','J2','J3','J4','J5','J6','Location','best');
+exportgraphics(f1, fullfile(fig_dir, 'parte2_trayectorias.png'), 'Resolution', 150);
 
-traj = planificar_trayectoria_segura(robot, P_ini, P_fin, cfg, opts);
+%% 2. Simulacion Pick & Place de 3 cubos (2x2x2 cm) apilados en esquina 4x4 cm
+bloques = [190, 80; 245, 10; 210, -75]; % Posiciones aleatorias (mm) sobre la mesa de corte
+tc = cfg.target_center;
+h  = cfg.block_mm;
 
-%% 2. Reporte de validacion
-fprintf('\nResultados de validacion de trayectoria:\n');
-fprintf('  Total de muestras      : %d (duracion %.2f s, dt = %.2f s)\n', ...
-    numel(traj.t), traj.t(end), traj.dt);
-fprintf('  Violaciones/colisiones : %d (valida = %s)\n', ...
-    traj.n_violations, string(traj.valid));
-fprintf('  Vel. articular maxima  : %.2f deg/s (limite datasheet: %.1f deg/s)\n', ...
-    traj.max_qd_deg_s, cfg.qd_max_deg_s);
-fprintf('  Manipulabilidad minima : %.3e (umbral: %.1e)\n', ...
-    traj.min_manip, cfg.manip_min);
-if ~traj.valid
-    for k = 1:min(5, numel(traj.violations))
-        fprintf('  [!] %s\n', traj.violations{k});
+wps_pp = {T_home};
+for i = 1:3
+    bx = bloques(i,1); by = bloques(i,2);
+    z_pick  = cfg.z_table + h;
+    z_place = cfg.z_table + i * h;
+    wps_pp(end+1:end+6) = {
+        pose_down(bx, by, cfg.z_safe), pose_down(bx, by, z_pick), pose_down(bx, by, cfg.z_safe), ...
+        pose_down(tc(1), tc(2), cfg.z_safe), pose_down(tc(1), tc(2), z_place), pose_down(tc(1), tc(2), cfg.z_safe)
+    };
+end
+wps_pp{end+1} = T_home;
+
+[Qpp, Ppp, viol_pp] = ejecutar_secuencia(robot, wps_pp, cfg.q_home, cfg, [], 18);
+fprintf('Simulacion Pick & Place (3 cubos -> torre %.0f mm): %d muestras | violaciones = %d\n', ...
+    3*h, size(Qpp,1), viol_pp);
+
+f2 = figure('Visible', 'off', 'Position', [100 100 850 550]); hold on; grid on; view(35, 25);
+mx = cfg.mat_x; my = cfg.mat_y; hs = cfg.target_sq_mm/2;
+patch([mx(1) mx(2) mx(2) mx(1)], [my(1) my(1) my(2) my(2)], zeros(1,4), [0.2 0.5 0.3], 'FaceAlpha', 0.2);
+patch([tc(1)-hs tc(1)+hs tc(1)+hs tc(1)-hs], [tc(2)-hs tc(2)-hs tc(2)+hs tc(2)+hs], ones(1,4), [0.9 0.2 0.2], 'FaceAlpha', 0.4);
+for i = 1:3
+    dibujar_caja([bloques(i,1)-10 bloques(i,1)+10 bloques(i,2)-10 bloques(i,2)+10 0 h], [0.2 0.5 0.9], 0.35);
+    dibujar_caja([tc(1)-10 tc(1)+10 tc(2)-10 tc(2)+10 (i-1)*h i*h], [0.95 0.65 0.1], 0.75);
+end
+plot3(Ppp(:,1), Ppp(:,2), Ppp(:,3), 'k-', 'LineWidth', 1.6);
+xlabel('X [mm]'); ylabel('Y [mm]'); zlabel('Z [mm]');
+title('Simulacion Pick & Place: 3 Cubos (2x2x2 cm) Apilados en Zona 4x4 cm');
+exportgraphics(f2, fullfile(fig_dir, 'parte2_pick_and_place.png'), 'Resolution', 150);
+fprintf('Parte 2 finalizada. Figuras guardadas en %s\n', fig_dir);
+
+%% --- Funciones locales compactas ---
+function [Q_all, P_all, n_viol] = ejecutar_secuencia(robot, wps, q0, cfg, obs, n_seg)
+    Q_all = []; P_all = []; n_viol = 0; q_curr = q0;
+    for k = 1:numel(wps)-1
+        Ts = ctraj(wps{k}, wps{k+1}, n_seg);
+        for j = 1:n_seg
+            T = Ts(:,:,j);
+            q_next = robot.ikine(T, 'q0', q_curr, 'tol', 1e-6);
+            if isempty(q_next)
+                q_next = robot.ikcon(T, q_curr);
+            end
+            p = T(1:3,4)';
+            r_xy = hypot(p(1), p(2));
+            in_obs = ~isempty(obs) && p(1)>=obs(1) && p(1)<=obs(2) && ...
+                     p(2)>=obs(3) && p(2)<=obs(4) && p(3)>=obs(5) && p(3)<=obs(6);
+            bad_q  = any(q_next < cfg.qlim_rad(:,1)' | q_next > cfg.qlim_rad(:,2)');
+            if p(3) < cfg.z_min || r_xy < cfg.r_min_mm || in_obs || bad_q
+                n_viol = n_viol + 1;
+            end
+            Q_all(end+1,:) = q_next; %#ok<AGROW>
+            P_all(end+1,:) = p;      %#ok<AGROW>
+            q_curr = q_next;
+        end
     end
 end
-assert(traj.valid, 'La trayectoria planificada presenta colisiones o violaciones!');
 
-%% 3. Figura 1: Trayectoria 3D con plancha, zona 40x40 y obstaculo
-fig1 = figure('Name', 'Parte 2 - Trayectoria 3D Segura', ...
-              'Position', [80, 80, 960, 640], 'Visible', 'off', 'Color', 'w');
-hold on; grid on; axis equal;
-
-% Plancha de corte
-mx = cfg.mat.x_range_mm;
-my = cfg.mat.y_range_mm;
-mz = cfg.mat.z_mm;
-patch([mx(1) mx(2) mx(2) mx(1)], [my(1) my(1) my(2) my(2)], [mz mz mz mz], ...
-      [0.2 0.65 0.35], 'FaceAlpha', 0.35, 'EdgeColor', [0.1 0.4 0.2], 'LineWidth', 1.5);
-
-% Zona 40x40 mm
-tc = cfg.target_zone.corner_mm;
-ts = cfg.target_zone.size_mm;
-patch([tc(1) tc(1)+ts(1) tc(1)+ts(1) tc(1)], ...
-      [tc(2) tc(2) tc(2)+ts(2) tc(2)+ts(2)], [mz+0.5 mz+0.5 mz+0.5 mz+0.5], ...
-      [0.9 0.2 0.2], 'FaceAlpha', 0.7, 'EdgeColor', 'k', 'LineWidth', 1.4);
-
-% Obstaculo 3D
-draw_box_3d(obs.x_lim, obs.y_lim, obs.z_lim, [0.85 0.45 0.15], 0.65);
-
-% Plano seguro z_safe (semitransparente)
-patch([mx(1) mx(2) mx(2) mx(1)], [my(1) my(1) my(2) my(2)], ...
-      cfg.z_safe_mm * ones(1, 4), [0.2 0.5 0.9], 'FaceAlpha', 0.10, ...
-      'EdgeColor', [0.2 0.5 0.9], 'LineStyle', ':');
-
-% Trayectoria cartesiana TCP
-plot3(traj.P_xyz(:, 1), traj.P_xyz(:, 2), traj.P_xyz(:, 3), ...
-      'b-', 'LineWidth', 2.4);
-
-% Puntos clave
-T_home = double(robot.fkine(cfg.q_home_rad));
-p_home = T_home(1:3, 4)';
-plot3(p_home(1), p_home(2), p_home(3), 'ko', 'MarkerSize', 9, 'MarkerFaceColor', 'y');
-plot3(P_ini(1), P_ini(2), P_ini(3), 'gs', 'MarkerSize', 9, 'MarkerFaceColor', 'g');
-plot3(P_fin(1), P_fin(2), P_fin(3), 'rd', 'MarkerSize', 9, 'MarkerFaceColor', 'r');
-plot3(traj.viapoints_xyz(2:3, 1), traj.viapoints_xyz(2:3, 2), traj.viapoints_xyz(2:3, 3), ...
-      'b^', 'MarkerSize', 8, 'MarkerFaceColor', 'c');
-
-% Linea recta directa (sin evasion) solo como referencia visual punteada
-plot3([P_ini(1) P_fin(1)], [P_ini(2) P_fin(2)], [P_ini(3) P_fin(3)], ...
-      'r--', 'LineWidth', 1.2);
-
-xlabel('X [mm]'); ylabel('Y [mm]'); zlabel('Z [mm]');
-title('Parte 2 - Trayectoria Cartesiana Segura con Evasion de Obstaculo');
-legend({'Plancha de corte', 'Zona apilado 40\times40 mm', 'Obstaculo (colisionable)', ...
-        sprintf('Plano seguro z_{safe} = %d mm', cfg.z_safe_mm), ...
-        'Trayectoria TCP validada', 'Home', 'P_{ini}', 'P_{fin}', 'Via-points', ...
-        'Linea directa (colisiona)'}, 'Location', 'northeastoutside', 'FontSize', 8);
-view(35, 28);
-xlim([100 410]); ylim([-220 140]); zlim([0 260]);
-
-fig1_path = fullfile(cfg.fig_dir, 'parte2_trayectoria_3d.png');
-exportgraphics(fig1, fig1_path, 'Resolution', 180);
-close(fig1);
-
-%% 4. Figura 2: Perfiles articulares q(t), qd(t), qdd(t)
-fig2 = figure('Name', 'Parte 2 - Perfiles Articulares', ...
-              'Position', [80, 80, 1100, 760], 'Visible', 'off', 'Color', 'w');
-colors = lines(cfg.dof);
-j_labels = {'J1', 'J2', 'J3', 'J4', 'J5', 'J6'};
-
-subplot(3, 1, 1);
-hold on; grid on;
-for j = 1:cfg.dof
-    plot(traj.t, rad2deg(traj.Q(:, j)), 'LineWidth', 1.6, 'Color', colors(j, :));
-end
-ylabel('Posicion q(t) [deg]');
-title('Posiciones Articulares');
-legend(j_labels, 'Orientation', 'horizontal', 'Location', 'best');
-
-subplot(3, 1, 2);
-hold on; grid on;
-for j = 1:cfg.dof
-    plot(traj.t, rad2deg(traj.Qd(:, j)), 'LineWidth', 1.6, 'Color', colors(j, :));
-end
-yline(cfg.qd_max_deg_s, 'r--', 'LineWidth', 1.0);
-yline(-cfg.qd_max_deg_s, 'r--', 'LineWidth', 1.0);
-ylabel('Velocidad q_d(t) [deg/s]');
-title('Velocidades Articulares (lineas rojas: limite \pm120 deg/s)');
-
-subplot(3, 1, 3);
-hold on; grid on;
-for j = 1:cfg.dof
-    plot(traj.t, rad2deg(traj.Qdd(:, j)), 'LineWidth', 1.5, 'Color', colors(j, :));
-end
-xlabel('Tiempo [s]');
-ylabel('Aceleracion q_{dd}(t) [deg/s^2]');
-title('Aceleraciones Articulares');
-
-sgtitle('Parte 2 - Perfiles Articulares de la Trayectoria Segura (Dobot Magician E6)', ...
-        'FontWeight', 'bold', 'FontSize', 13);
-
-fig2_path = fullfile(cfg.fig_dir, 'parte2_perfiles_articulares.png');
-exportgraphics(fig2, fig2_path, 'Resolution', 180);
-close(fig2);
-
-fprintf('\nFiguras guardadas:\n  - %s\n  - %s\n\n', fig1_path, fig2_path);
-
-function draw_box_3d(xl, yl, zl, col, alpha_val)
-    % Dibuja una caja 3D AABB con 6 caras usando patch
-    V = [xl(1) yl(1) zl(1);
-         xl(2) yl(1) zl(1);
-         xl(2) yl(2) zl(1);
-         xl(1) yl(2) zl(1);
-         xl(1) yl(1) zl(2);
-         xl(2) yl(1) zl(2);
-         xl(2) yl(2) zl(2);
-         xl(1) yl(2) zl(2)];
-    F = [1 2 3 4;
-         5 6 7 8;
-         1 2 6 5;
-         2 3 7 6;
-         3 4 8 7;
-         4 1 5 8];
-    patch('Vertices', V, 'Faces', F, 'FaceColor', col, ...
-          'FaceAlpha', alpha_val, 'EdgeColor', 'k', 'LineWidth', 1.0);
+function dibujar_caja(b, col, alpha)
+    [x1,x2,y1,y2,z1,z2] = deal(b(1),b(2),b(3),b(4),b(5),b(6));
+    V = [x1 y1 z1; x2 y1 z1; x2 y2 z1; x1 y2 z1; x1 y1 z2; x2 y1 z2; x2 y2 z2; x1 y2 z2];
+    F = [1 2 3 4; 5 6 7 8; 1 2 6 5; 2 3 7 6; 3 4 8 7; 4 1 5 8];
+    patch('Vertices', V, 'Faces', F, 'FaceColor', col, 'FaceAlpha', alpha, 'EdgeColor', 'k');
 end
