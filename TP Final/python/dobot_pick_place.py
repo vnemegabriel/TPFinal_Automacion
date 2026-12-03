@@ -49,6 +49,7 @@ class MockDobot:
         self.log.append(cmd)
         return "0,{},OK;"
 
+    def Connect(self): return self._rec("Connect()")
     def ClearError(self): return self._rec("ClearError()")
     def EnableRobot(self): return self._rec("EnableRobot()")
     def DisableRobot(self): return self._rec("DisableRobot()")
@@ -75,6 +76,7 @@ class DobotController:
         else:
             from DobotTCP import Dobot
             self.bot = Dobot(self.cfg["robot_ip"], self.cfg["robot_port"])
+        self.bot.Connect()
         self.bot.SetWaitForMotion(True)
         self.bot.SetRaiseOnError(True)
         self.bot.ClearError()
@@ -142,6 +144,7 @@ def check_dh_firmware(cfg: dict, dry_run: bool) -> None:
     else:
         from DobotTCP import Dobot
         bot = Dobot(cfg["robot_ip"], cfg["robot_port"])
+        bot.Connect()
         try:
             resp = str(bot.PositiveKin(0, 0, 0, 0, 0, 0))
         finally:
@@ -173,6 +176,9 @@ def main() -> None:
     ap.add_argument("--calibrate", action="store_true", help="Calibra homografia haciendo click en 4 esquinas")
     ap.add_argument("--check-dh", action="store_true", help="Verifica URDF contra PositiveKin sin mover el robot")
     ap.add_argument("--live", action="store_true", help="Ejecucion real con camara y Dobot Magician E6")
+    ap.add_argument("--ip", type=str, default=CFG["robot_ip"], help="IP del Dobot o gemelo digital (127.0.0.1)")
+    ap.add_argument("--port", type=int, default=CFG["robot_port"], help="Puerto TCP Dashboard (default 29999)")
+    ap.add_argument("--calib", type=Path, help="Ruta a calibration.json (default: calibration.json local)")
     ap.add_argument("--image", type=Path, help="Foto guardada para probar vision sin camara")
     ap.add_argument("--bg-image", type=Path, help="Foto de mesa vacia (para --method background_diff)")
     ap.add_argument("--method", choices=["adaptive_contour", "background_diff", "hsv_color"], default="adaptive_contour")
@@ -181,10 +187,12 @@ def main() -> None:
     ap.add_argument("--auto", action="store_true", help="No pedir confirmacion antes de mover en --live")
     args = ap.parse_args()
 
+    CFG["robot_ip"] = args.ip
+    CFG["robot_port"] = args.port
     CFG["gripper_mode"] = args.gripper
     CFG["speed_factor"] = args.speed
     base_dir = Path(__file__).resolve().parent
-    calib_path = base_dir / "calibration.json"
+    calib_path = args.calib if args.calib is not None else (base_dir / "calibration.json")
 
     if args.check_dh:
         check_dh_firmware(CFG, dry_run=args.dry_run)

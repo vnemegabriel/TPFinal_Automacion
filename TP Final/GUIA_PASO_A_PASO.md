@@ -27,13 +27,14 @@
 2. `parte1_caracterizacion.m`: verificación FK vs. URDF oficial, FK→IK, espacio de trabajo 3D + zona segura y **modelo simbólico** de sensibilidad a errores de medida (`figuras/parte1_*.png`).
 3. `parte2_trayectorias.m`: control de trayectorias con evasión de obstáculos y simulación completa de apilado de los 3 cubos `2×2×2 cm` en la esquina `4×4 cm` (`figuras/parte2_*.png`).
 
-### Python — Parte 3 y Robot Real (`TP Final/python/`, 2 archivos)
+### Python — Parte 3, Gemelo Digital y Robot Real (`TP Final/python/`, 3 archivos)
 1. `vision.py`: calibración interactiva por homografía (4 esquinas de la mesa) + detección modular de cubos `20×20 mm` (`adaptive_contour`, `background_diff`, `hsv_color`) + generador sintético offline.
-2. `dobot_pick_place.py`: configuración central `CFG`, controlador seguro sobre `DobotTCP` (+ `MockDobot` para `--dry-run`), verificador `--check-dh` contra `PositiveKin` y CLI completo.
+2. `dobot_pick_place.py`: configuración central `CFG`, controlador seguro sobre `DobotTCP` (`Connect()`, `--ip`, `--port`, `--calib`), verificador `--check-dh` contra `PositiveKin` y CLI completo.
+3. `gemelo_digital.py`: gemelo digital del Dobot Magician E6 basado en el URDF oficial + servidor TCP Dobot V4 en `127.0.0.1:29999`, física de ventosa/apilado y cámara cenital virtual (`virtual_cam.png`, `virtual_calibration.json`), para probar el 100% del flujo `DobotTCP` antes de ir al lab.
 
 ---
 
-## 3. Antes de enchufar el Dobot (Verificación Offline)
+## 3. Antes de enchufar el Dobot (Verificación Offline y Gemelo Digital)
 
 ```powershell
 # MATLAB: correr Partes 1 y 2 completas (genera 4 figuras en TP Final\matlab\figuras\)
@@ -42,9 +43,11 @@ matlab -batch "addpath('TP Final/matlab'); parte1_caracterizacion; parte2_trayec
 # Python: probar visión (escena sintética) + apilado simulado (MockDobot)
 & "TP Final\.venv\Scripts\python.exe" "TP Final\python\dobot_pick_place.py" --dry-run
 
-# Python: probar visión sobre una foto real guardada (ej. sacada con webcam/celular)
-& "TP Final\.venv\Scripts\python.exe" "TP Final\python\dobot_pick_place.py" --calibrate --image "foto.jpg"
-& "TP Final\.venv\Scripts\python.exe" "TP Final\python\dobot_pick_place.py" --image "foto.jpg" --method adaptive_contour
+# Gemelo Digital (Terminal 1): levantar servidor TCP 127.0.0.1:29999 + visor 3D + cámara virtual
+& "TP Final\.venv\Scripts\python.exe" "TP Final\python\gemelo_digital.py"
+
+# Gemelo Digital (Terminal 2): ejecutar el MISMO código DobotTCP real contra el gemelo
+& "TP Final\.venv\Scripts\python.exe" "TP Final\python\dobot_pick_place.py" --live --ip 127.0.0.1 --image "TP Final\python\virtual_cam.png" --calib "TP Final\python\virtual_calibration.json" --auto
 ```
 
 ---
