@@ -12,6 +12,7 @@ python/gemelo_snapshot.png
 python/calibration.json
 python/virtual_calibration.json
 python/dh_identificacion.json
+python/lab_config.json
 
 # Archivos temporales de Python, MATLAB y SO
 __pycache__/

@@ -203,8 +203,9 @@ def _segment_foreground(
         dist = np.linalg.norm(lab - bg_med, axis=2)
         _, mask = cv2.threshold(np.clip(dist, 0, 255).astype(np.uint8), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-    k = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
-    return cv2.morphologyEx(cv2.morphologyEx(mask, cv2.MORPH_OPEN, k), cv2.MORPH_CLOSE, k)
+    # Apertura eliptica (13x13 ~ 3.2 mm) sin cierre posterior para cortar puentes finos entre esquinas
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    return cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
 
 
 def _max_inscribed_circle(cnt: np.ndarray, bx: int, by: int, bw: int, bh: int) -> tuple[float, float, float]:
