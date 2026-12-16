@@ -22,8 +22,10 @@ from typing import Any
 import cv2
 import numpy as np
 
-from dobot_pick_place import CFG, DobotController
-from vision import PX_PER_MM, compute_homography, detect_blocks, mat_to_robot_xy
+from calibracion import PX_PER_MM, homografia, mat_to_robot_xy, robot_to_mat_xy
+from config import CFG, cfg_simulacion
+from robot import DobotController
+from vision import detect_blocks
 
 # === 1. CINEMATICA EXACTA DEL URDF (me6_robot.urdf) ===
 DH_D = (166.80, 0.0, 0.0, 86.00, 101.00, 47.00)
@@ -39,39 +41,8 @@ CAM_PANEL_BOX = (W3 + 10, 10, WR - 20, 340)
 
 
 def build_sim_cfg(base_cfg: dict | None = None) -> dict:
-    """Construye la configuracion del gemelo digital alineada con `dobot_pick_place.py --sim`."""
-    sim = dict(CFG if base_cfg is None else base_cfg)
-    sim.update({
-        "mat_size_mm": (200.0, 260.0),
-        "calib_pts_mm": [(0.0, 0.0), (200.0, 0.0), (200.0, 260.0), (0.0, 260.0)],
-        "robot_occlusion_box_mm": None,
-        "mat_origin_robot_mm": (150.0, -130.0),
-        "mat_rot_deg": 0.0,
-        "mat_y_flip": False,
-        "z_table_mm": 0.0,
-        "z_safe_mm": 130.0,
-        "r_max_mm": 440.0,
-        "z_min_mm": 5.0,
-        "block_mm": 20.0,
-        "nominal_piece_mm": 20.0,
-        "min_piece_mm": 12.0,
-        "use_vacuum_sensor": False,
-        "detect_overlapped": False,
-        "target_center_mat_mm": (175.0, 25.0),
-    })
-    return sim
-
-
-def _robot_to_mat_xy(xr: float, yr: float, cfg: dict) -> tuple[float, float]:
-    """Inversa exacta de `mat_to_robot_xy` (robot mm -> plancha mm)."""
-    ang = math.radians(cfg["mat_rot_deg"])
-    c, s = math.cos(ang), math.sin(ang)
-    ox, oy = cfg["mat_origin_robot_mm"]
-    dx, dy = xr - ox, yr - oy
-    xm = c * dx + s * dy
-    yf = -s * dx + c * dy
-    ym = -yf if cfg.get("mat_y_flip", False) else yf
-    return float(xm), float(ym)
+    """Configuracion del gemelo digital: la misma celda que MATLAB y que `dobot_pick_place.py --sim`."""
+    return cfg_simulacion(base_cfg)
 
 
 def _quintic_s(u: float) -> float:
@@ -271,7 +242,7 @@ class DigitalTwin:
         # Texturas reales extraidas de `TP Final/fotos_piezas/` (con respaldo procedural)
         w_mm, h_mm = cfg["mat_size_mm"]
         self.W_mat, self.H_mat = int(w_mm * PX_PER_MM), int(h_mm * PX_PER_MM)
-        self.side_px = int(cfg.get("nominal_piece_mm", cfg["block_mm"]) * PX_PER_MM)
+        self.side_px = int(cfg["pieza_diametro_mm"] * PX_PER_MM)
         real_mat, real_pieces = _extract_real_textures(self.side_px, self.W_mat, self.H_mat)
         self.using_real_photos = bool(real_pieces)
         self.mat_tex = self._build_mat_texture(real_mat)
@@ -280,7 +251,7 @@ class DigitalTwin:
         self.cam_dst_pts = np.array([[95, 70], [725, 82], [755, 575], [60, 560]], np.float64)
         self.cam_size = (820, 640)
         mat_corners = np.array([[0, 0], [w_mm, 0], [w_mm, h_mm], [0, h_mm]], np.float64)
-        self.H_cam_to_mat = compute_homography(self.cam_dst_pts, mat_corners)
+        self.H_cam_to_mat = homografia(self.cam_dst_pts, mat_corners)
         self.H_matpx_to_cam = cv2.getPerspectiveTransform(
             np.array([[0, 0], [self.W_mat, 0], [self.W_mat, self.H_mat], [0, self.H_mat]], np.float32),
             self.cam_dst_pts.astype(np.float32),
@@ -288,7 +259,9 @@ class DigitalTwin:
         self._cam_mask = cv2.warpPerspective(
             np.full((self.H_mat, self.W_mat), 255, np.uint8), self.H_matpx_to_cam, self.cam_size
         ) > 127
-        self._cube_mask_src = np.full((self.side_px, self.side_px), 255, np.uint8)
+        # las piezas son discos: la camara virtual ve un circulo
+        self._cube_mask_src = np.zeros((self.side_px, self.side_px), np.uint8)
+        cv2.circle(self._cube_mask_src, (self.side_px // 2, self.side_px // 2), self.side_px // 2, 255, -1)
 
         self.cubes: list[dict[str, Any]] = []
         self.held_idx: int | None = None
@@ -309,7 +282,7 @@ class DigitalTwin:
             for g in range(0, int(h_mm) + 1, 10):
                 cv2.line(mat, (0, int(g * PX_PER_MM)), (self.W_mat, int(g * PX_PER_MM)), (85, 135, 75), 1)
         tcx, tcy = self.cfg["target_center_mat_mm"]
-        hs = self.cfg["target_square_mm"] / 2.0
+        hs = self.cfg["target_size_mm"][0] / 2.0
         cv2.rectangle(
             mat,
             (int((tcx - hs) * PX_PER_MM), int((tcy - hs) * PX_PER_MM)),
@@ -376,7 +349,7 @@ class DigitalTwin:
             with self.lock:
                 cubes_snap = sorted(enumerate(self.cubes), key=lambda it: it[1]["z"])
             for idx, c in cubes_snap:
-                xm, ym = _robot_to_mat_xy(c["x"], c["y"], self.cfg)
+                xm, ym = robot_to_mat_xy(c["x"], c["y"], self.cfg)
                 cx, cy = xm * PX_PER_MM, ym * PX_PER_MM
                 tex = self.cube_textures[idx]
                 M = cv2.getRotationMatrix2D((side_px / 2.0, side_px / 2.0), -c["angle"], 1.0)
@@ -505,7 +478,7 @@ class DigitalTwin:
 
     def stacked_count(self) -> int:
         tx, ty = mat_to_robot_xy(*self.cfg["target_center_mat_mm"], self.cfg)
-        hs = self.cfg["target_square_mm"] / 2.0
+        hs = self.cfg["target_size_mm"][0] / 2.0
         with self.lock:
             return sum(
                 1 for i, c in enumerate(self.cubes)
@@ -682,14 +655,13 @@ def render_dashboard(twin: DigitalTwin, yaw: float = -40.0, pitch: float = 30.0,
 
     # Plancha de corte y cuadrado objetivo 4x4 cm en 3D
     w_mm, h_mm = twin.cfg["mat_size_mm"]
-    ox, oy = twin.cfg["mat_origin_robot_mm"]
     z0 = float(twin.cfg["z_table_mm"])
-    mat_3d = np.array([[ox, oy, z0], [ox + w_mm, oy, z0], [ox + w_mm, oy + h_mm, z0], [ox, oy + h_mm, z0]])
+    mat_3d = np.array([[*mat_to_robot_xy(x, y, twin.cfg), z0] for x, y in ((0, 0), (w_mm, 0), (w_mm, h_mm), (0, h_mm))])
     cv2.fillConvexPoly(v3d, _project_pts(mat_3d, yaw, pitch, dist, (W3, H3)), (52, 92, 46))
     cv2.polylines(v3d, [_project_pts(mat_3d, yaw, pitch, dist, (W3, H3))], True, (110, 175, 100), 2, cv2.LINE_AA)
 
     tx, ty = mat_to_robot_xy(*twin.cfg["target_center_mat_mm"], twin.cfg)
-    hs = twin.cfg["target_square_mm"] / 2.0
+    hs = twin.cfg["target_size_mm"][0] / 2.0
     tgt_3d = np.array([[tx - hs, ty - hs, z0 + 0.5], [tx + hs, ty - hs, z0 + 0.5], [tx + hs, ty + hs, z0 + 0.5], [tx - hs, ty + hs, z0 + 0.5]])
     cv2.polylines(v3d, [_project_pts(tgt_3d, yaw, pitch, dist, (W3, H3))], True, (80, 90, 240), 2, cv2.LINE_AA)
 
@@ -758,8 +730,57 @@ def render_dashboard(twin: DigitalTwin, yaw: float = -40.0, pitch: float = 30.0,
     return canvas
 
 
+class BotGemelo:
+    """Adaptador con la interfaz de DobotTCP.Dobot que habla directo con el gemelo (sin TCP).
+    Permite correr el programa principal completo (vision + planificador + robot) contra el gemelo."""
+
+    def __init__(self, twin: "DigitalTwin"):
+        self.twin = twin
+        self.log: list[str] = []
+
+    def esperar(self) -> None:
+        while self.twin.robot_mode == 7 or not self.twin.cmd_q.empty():
+            time.sleep(0.01)
+
+    def _send(self, cmd: str):
+        self.log.append(cmd)
+        r = self.twin.handle_command(cmd)
+        m = re.match(r"^(-?\d+),\{(.*)\},", r)
+        code = m.group(1) if m else "-1"
+        if code != "0":
+            raise RuntimeError(f"Gemelo: error {code} en {cmd}")
+        return ("No error", m.group(2), cmd)
+
+    def Connect(self): return None
+    def Disconnect(self): return None
+    def SetWaitForMotion(self, v): return None
+    def SetRaiseOnError(self, v): return None
+    def ClearError(self): return self._send("ClearError()")
+    def EnableRobot(self): return self._send("EnableRobot()")
+    def DisableRobot(self): return self._send("DisableRobot()")
+    def SpeedFactor(self, v): return self._send(f"SpeedFactor({v})")
+    def RobotMode(self): return self._send("RobotMode()")
+    def MovJ(self, t): return self._send(f"MovJ({t})")
+    def MovL(self, t): return self._send(f"MovL({t})")
+    def ToolDO(self, i, v): return self._send(f"ToolDO({i},{v})")
+    def DO(self, i, v): return self._send(f"DO({i},{v})")
+    def ToolDI(self, i):
+        self.esperar()
+        return self._send(f"ToolDI({i})")
+    def DI(self, i): return self.ToolDI(i)
+    def GetPose(self, user=0, tool=0):
+        self.esperar()
+        return self._send("GetPose()")
+    def InverseKin(self, *p): return self._send("InverseKin(" + ",".join(str(v) for v in p) + ")")
+
+
 def run_self_test(n_seeds: int = 10) -> int:
-    """Bateria de robustez: N escenas aleatorias (vision+IK+apilado) + tests negativos de seguridad."""
+    """Bateria de robustez: tests negativos de seguridad + N escenas aleatorias resueltas por el
+    programa principal completo (percibir -> planificar -> ejecutar) contra el gemelo."""
+    import contextlib
+    import io
+    from dobot_pick_place import correr
+
     sim_cfg = build_sim_cfg()
     twin = DigitalTwin(sim_cfg, seed=1, sim_speed=25.0)
     ctrl = DobotController(sim_cfg, dry_run=True)
@@ -767,7 +788,7 @@ def run_self_test(n_seeds: int = 10) -> int:
     pos_errs: list[float] = []
     max_dq_all, total_col = 0.0, 0
 
-    # 1. Tests negativos de seguridad (limites de espacio de trabajo y deteccion < 3 piezas)
+    # 1. Tests negativos de seguridad (limites de espacio de trabajo y mesa vacia)
     bad_poses = [
         ("r<r_min", (sim_cfg["r_min_mm"] - 20.0, 0.0, 100.0)),
         ("r>r_max", (sim_cfg["r_max_mm"] + 20.0, 0.0, 100.0)),
@@ -785,41 +806,25 @@ def run_self_test(n_seeds: int = 10) -> int:
         print(f"[FAIL] Mesa vacia detecto {len(empty_det)} falsos positivos")
         ok_all = False
 
-    # 2. Estres sobre N semillas aleatorias (vision + MovJ/MovL quinticos + apilado 3/3)
-    h, z_safe = sim_cfg["block_mm"], sim_cfg["z_safe_mm"]
-    z_pick = sim_cfg["z_table_mm"] + h - sim_cfg["z_pick_offset_mm"]
-    tx, ty = mat_to_robot_xy(*sim_cfg["target_center_mat_mm"], sim_cfg)
-    q_h = ",".join(f"{v:.2f}" for v in sim_cfg["q_home_deg"])
+    # 2. N semillas: el programa principal resuelve cada escena en el gemelo
+    calib = {"H": twin.H_cam_to_mat, "camera": None}
     for seed in range(1, n_seeds + 1):
         twin.reset_cubes(seed)
         gt = [(c["x"], c["y"]) for c in twin.cubes]
-        blocks = detect_blocks(twin.render_virtual_camera(True), twin.H_cam_to_mat, sim_cfg)
-        if len(blocks) != 3:
-            print(f"[FAIL] Seed {seed}: detectados {len(blocks)}/3")
-            ok_all = False
-            continue
-        for b in blocks:
+        bot = BotGemelo(twin)
+        first = detect_blocks(twin.render_virtual_camera(True), twin.H_cam_to_mat, sim_cfg)
+        for b in first:
             pos_errs.append(min(math.hypot(b["x_mm"] - gx, b["y_mm"] - gy) for gx, gy in gt))
-        twin.handle_command("EnableRobot()")
-        twin.handle_command("SpeedFactor(100)")
-        twin.handle_command(f"MovJ(joint={{{q_h}}})")
-        for i, b in enumerate(blocks, 1):
-            z_pl = sim_cfg["z_table_mm"] + i * h + sim_cfg["z_place_clearance_mm"]
-            bx, by, ang = b["x_mm"], b["y_mm"], b["angle_deg"]
-            for c in (
-                f"MovJ(pose={{{bx:.2f},{by:.2f},{z_safe:.2f},180,0,0}})",
-                f"MovL(pose={{{bx:.2f},{by:.2f},{z_pick:.2f},180,0,{ang:.2f}}})",
-                "ToolDO(1,1)",
-                f"MovL(pose={{{bx:.2f},{by:.2f},{z_safe:.2f},180,0,{ang:.2f}}})",
-                f"MovJ(pose={{{tx:.2f},{ty:.2f},{z_safe:.2f},180,0,0}})",
-                f"MovL(pose={{{tx:.2f},{ty:.2f},{z_pl:.2f},180,0,0}})",
-                "ToolDO(1,0)",
-                f"MovL(pose={{{tx:.2f},{ty:.2f},{z_safe:.2f},180,0,0}})",
-            ):
-                twin.handle_command(c)
-        twin.handle_command(f"MovJ(joint={{{q_h}}})")
-        while twin.robot_mode == 7 or not twin.cmd_q.empty():
-            time.sleep(0.02)
+
+        def foto():
+            bot.esperar()
+            return twin.render_virtual_camera(True)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with DobotController(sim_cfg, dry_run=True, bot=bot) as c:
+                bot.SpeedFactor(100)
+                correr(c, foto, calib, sim_cfg, mover_para_foto=False)
+        bot.esperar()
         max_dq_all = max(max_dq_all, twin.max_dq_deg)
         total_col += len(twin.collisions)
         if twin.stacked_count() != 3 or twin.collisions or twin.max_dq_deg > 45.0:

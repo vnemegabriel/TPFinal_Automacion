@@ -1,0 +1,12 @@
+Piezas para imprimir - TP Final Dobot E6 (medidas en mm, todas cilindros)
+
+Archivo                       Cantidad          Color
+bloque_50x10mm_blanco.stl     4 (3 + repuesto)  blanco mate
+mesa_55x10mm_azul.stl         1                 azul fuerte mate (no celeste ni turquesa)
+escalera_45x10mm_roja.stl     1                 rojo fuerte mate (no naranja ni rosa)
+escalera_45x80mm_roja.stl     1                 rojo fuerte mate
+
+Impresion:
+- Bloques: 5 capas solidas arriba y abajo (la ventosa necesita la cara de arriba lisa y cerrada).
+- Mesa y escaleras: relleno 15 %, 3 perimetros, impresas paradas.
+- Todo en filamento mate (el brillo hace reflejos blancos que confunden a la camara).

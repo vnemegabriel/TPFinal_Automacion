@@ -7,6 +7,8 @@ python/debug_*.png
 python/virtual_cam.png
 python/virtual_bg.png
 python/gemelo_snapshot.png
+python/pruebas/
+python/mesa_vacia.png
 
 # Parametros generados al chequear DH y calibrar camara
 python/calibration.json
